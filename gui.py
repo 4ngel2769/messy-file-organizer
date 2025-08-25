@@ -1,8 +1,8 @@
 import os
 import sys
 import json
-import threading
 import shutil
+import threading
 import winreg
 from collections import defaultdict
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, 
@@ -10,9 +10,66 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, QVB
                              QGroupBox, QFormLayout, QCheckBox, QSpinBox, QListWidget, 
                              QListWidgetItem, QMessageBox, QInputDialog, QScrollArea,
                              QAction, QMenu, QProgressBar, QTableWidget, QTableWidgetItem,
-                             QHeaderView, QDateEdit, QTimeEdit, QComboBox, QRadioButton)
+                             QHeaderView, QDateEdit, QTimeEdit, QComboBox, QRadioButton,
+                             QDialog, QDialogButtonBox)
 from PyQt5.QtCore import Qt, QSize, QSettings, QDateTime, QTimer
-from PyQt5.QtGui import QIcon, QPixmap, QPalette, QColor, QFont, QFontMetrics
+from PyQt5.QtGui import QIcon, QPixmap, QPalette, QColor, QFont, QFontMetrics, QFontDatabase
+
+class NewCategoryDialog(QDialog):
+    def __init__(self, downloads_folder, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add New Category")
+        self.setMinimumWidth(400)
+        self.downloads_folder = downloads_folder
+
+        layout = QVBoxLayout(self)
+
+        # Category name input
+        name_layout = QHBoxLayout()
+        name_label = QLabel("Category Name:")
+        self.name_edit = QLineEdit()
+        name_layout.addWidget(name_label)
+        name_layout.addWidget(self.name_edit)
+        layout.addLayout(name_layout)
+
+        # Path input and browse
+        path_layout = QHBoxLayout()
+        path_label = QLabel("Folder Path:")
+        self.path_edit = QLineEdit()
+        self.browse_button = QPushButton("Browse.")
+        path_layout.addWidget(path_label)
+        path_layout.addWidget(self.path_edit)
+        path_layout.addWidget(self.browse_button)
+        layout.addLayout(path_layout)
+
+        # Dialog buttons
+        self.button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        layout.addWidget(self.button_box)
+
+        # Connections
+        self.name_edit.textChanged.connect(self.update_path)
+        self.browse_button.clicked.connect(self.browse_folder)
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+
+        # Set initial path
+        self.update_path()
+
+    def update_path(self):
+        name = self.name_edit.text().strip()
+        if name:
+            suggested = os.path.join(self.downloads_folder, name)
+        else:
+            suggested = self.downloads_folder
+        self.path_edit.setText(suggested)
+
+    def browse_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Folder", self.path_edit.text())
+        if folder:
+            self.path_edit.setText(folder)
+
+    def get_values(self):
+        return self.name_edit.text().strip(), self.path_edit.text().strip()
 
 class MessyFileOrganizerGUI(QMainWindow):
     def __init__(self):
@@ -111,6 +168,7 @@ class MessyFileOrganizerGUI(QMainWindow):
                 "Music": [".mp3", ".wav", ".aac", ".flac", ".ogg"]
             },
             "notifications": True,
+            "minimize_to_tray": True,
             "scheduled_organization": {
                 "enabled": False,
                 "frequency": "daily",
@@ -219,7 +277,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         downloads_group = QGroupBox("Downloads Folder")
         downloads_layout = QHBoxLayout(downloads_group)
         self.downloads_folder_edit = QLineEdit(self.config["downloads_folder"])
-        browse_button = QPushButton("Browse...")
+        browse_button = QPushButton("Browse.")
         browse_button.clicked.connect(self.browse_downloads_folder)
         downloads_layout.addWidget(self.downloads_folder_edit)
         downloads_layout.addWidget(browse_button)
@@ -232,6 +290,14 @@ class MessyFileOrganizerGUI(QMainWindow):
         self.notifications_checkbox.setChecked(self.config["notifications"])
         notifications_layout.addWidget(self.notifications_checkbox)
         layout.addWidget(notifications_group)
+        
+        # Minimize to tray section
+        minimize_group = QGroupBox("Window Behavior")
+        minimize_layout = QVBoxLayout(minimize_group)
+        self.minimize_to_tray_checkbox = QCheckBox("Minimize to system tray when closing")
+        self.minimize_to_tray_checkbox.setChecked(self.config.get("minimize_to_tray", True))
+        minimize_layout.addWidget(self.minimize_to_tray_checkbox)
+        layout.addWidget(minimize_group)
         
         # Theme section
         theme_group = QGroupBox("Appearance")
@@ -290,7 +356,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         for category, folder in self.config["folders"].items():
             row_layout = QHBoxLayout()
             folder_edit = QLineEdit(folder)
-            browse_button = QPushButton("Browse...")
+            browse_button = QPushButton("Browse.")
             browse_button.setProperty("category", category)
             browse_button.clicked.connect(self.browse_category_folder)
             row_layout.addWidget(folder_edit)
@@ -425,60 +491,28 @@ class MessyFileOrganizerGUI(QMainWindow):
             self.category_edits[category].setText(folder)
     
     def add_new_category(self):
-        # First, get the category name
-        category, ok = QInputDialog.getText(self, "Add Category", "Enter new category name:")
-        if not ok or not category:
-            return
-            
-        # Check if category already exists
-        if category in self.config["folders"]:
-            QMessageBox.warning(self, "Category Exists", "This category already exists.")
-            return
-        
-        # Set default path in Downloads folder
-        downloads_folder = self.downloads_folder_edit.text()
-        default_path = os.path.join(downloads_folder, category)
-        
-        # Let user select the folder path with default suggested
-        folder = QFileDialog.getExistingDirectory(
-            self, 
-            f"Select Folder for '{category}' Category", 
-            default_path
-        )
-        
-        # If user cancels folder selection, use the default path
-        if not folder:
-            # Ask if they want to use the default path
-            reply = QMessageBox.question(
-                self, 
-                "Use Default Path?", 
-                f"No folder selected. Use default path:\n{default_path}?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes
-            )
-            if reply == QMessageBox.Yes:
-                folder = default_path
-            else:
-                return  # User cancelled completely
-        
-        # Add the new category to config
-        self.config["folders"][category] = folder
-        self.config["file_types"][category] = []
-        
-        # Create the folder if it doesn't exist
-        try:
-            os.makedirs(folder, exist_ok=True)
-        except Exception as e:
-            QMessageBox.warning(self, "Folder Creation Failed", 
-                              f"Could not create folder '{folder}':\n{str(e)}")
-            return
-        
-        # Refresh the UI to show the new category
-        self.setup_ui()
-        
-        # Show success message
-        QMessageBox.information(self, "Category Added", 
-                              f"Category '{category}' added successfully!\nPath: {folder}")
+        dialog = NewCategoryDialog(self.downloads_folder_edit.text(), self)
+        if dialog.exec_() == QDialog.Accepted:
+            category, folder = dialog.get_values()
+            if not category:
+                QMessageBox.warning(self, "Invalid Name", "Category name cannot be empty.")
+                return
+            if category in self.config["folders"]:
+                QMessageBox.warning(self, "Category Exists", "This category already exists.")
+                return
+            if not folder:
+                QMessageBox.warning(self, "Invalid Path", "Folder path cannot be empty.")
+                return
+            # Add to config
+            self.config["folders"][category] = folder
+            self.config["file_types"][category] = []
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except Exception as e:
+                QMessageBox.warning(self, "Folder Creation Failed", f"Could not create folder '{folder}':\n{str(e)}")
+                return
+            self.setup_ui()
+            QMessageBox.information(self, "Category Added", f"Category '{category}' added successfully!\nPath: {folder}")
 
     def add_extension(self):
         sender = self.sender()
@@ -571,6 +605,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         # Update config from UI
         self.config["downloads_folder"] = self.downloads_folder_edit.text()
         self.config["notifications"] = self.notifications_checkbox.isChecked()
+        self.config["minimize_to_tray"] = self.minimize_to_tray_checkbox.isChecked()
 
         # Update category folders
         for category, edit in self.category_edits.items():
@@ -856,6 +891,24 @@ class MessyFileOrganizerGUI(QMainWindow):
 
         # Hide progress bar when done
         self.duplicate_progress.setVisible(False)
+
+    def closeEvent(self, event):
+        minimize_to_tray = self.config.get("minimize_to_tray", True)
+        if minimize_to_tray:
+            event.ignore()
+            self.hide()
+            # Optional: Show a notification or message
+            try:
+                from plyer import notification
+                notification.notify(
+                    title="Messy File Organizer",
+                    message="Application minimized to tray. Right-click the tray icon to exit.",
+                    timeout=5
+                )
+            except Exception:
+                pass
+        else:
+            event.accept()
 
 def main():
     app = QApplication(sys.argv)

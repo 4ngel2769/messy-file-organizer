@@ -4,7 +4,7 @@ QMainWindow, QDialog {
 }
 
 QWidget {
-    font-family: 'Segoe UI', Arial, sans-serif;
+    font-family: 'Sen', 'Segoe UI', Arial, sans-serif;
     font-size: 10pt;
     color: #333333;
 }

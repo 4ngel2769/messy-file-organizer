@@ -4,6 +4,7 @@ import os
 import argparse
 
 def main():
+    print("Main: Starting Messy File Organizer...")
     parser = argparse.ArgumentParser(description="Messy File Organizer - A tool to organize your messy downloads folder")
     parser.add_argument('--cli', action='store_true', help='Run in command-line mode instead of GUI')
     parser.add_argument('--config', default=os.path.join(os.path.expanduser("~"), '.config', 'mfo', 'config.json'),
@@ -30,6 +31,11 @@ def main():
             sys.exit(app.exec_())
         except ImportError:
             print("Error: PyQt5 is required for the GUI. Install it with 'pip install PyQt5' or run with --cli flag.")
+            sys.exit(1)
+        except Exception as e:
+            print("Error starting GUI:", e)
+            import traceback
+            traceback.print_exc()
             sys.exit(1)
 
 if __name__ == "__main__":
