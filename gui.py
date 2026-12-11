@@ -2,8 +2,8 @@ import os
 import sys
 import json
 import shutil
+import tempfile
 import threading
-import winreg
 from collections import defaultdict
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, 
                              QHBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog, 
@@ -11,8 +11,8 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, QVB
                              QListWidgetItem, QMessageBox, QInputDialog, QScrollArea,
                              QAction, QMenu, QProgressBar, QTableWidget, QTableWidgetItem,
                              QHeaderView, QDateEdit, QTimeEdit, QComboBox, QRadioButton,
-                             QDialog, QDialogButtonBox)
-from PyQt5.QtCore import Qt, QSize, QSettings, QDateTime, QTimer
+                             QDialog, QDialogButtonBox, QSystemTrayIcon)
+from PyQt5.QtCore import Qt, QSize, QSettings, QDateTime, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap, QPalette, QColor, QFont, QFontMetrics, QFontDatabase
 
 class NewCategoryDialog(QDialog):
@@ -72,10 +72,20 @@ class NewCategoryDialog(QDialog):
         return self.name_edit.text().strip(), self.path_edit.text().strip()
 
 class MessyFileOrganizerGUI(QMainWindow):
+    duplicate_scan_progress = pyqtSignal(int)
+    duplicate_scan_results = pyqtSignal(list)
+    duplicate_scan_finished = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Messy File Organizer")
         self.setMinimumSize(800, 600)
+        self.tray_icon = None
+        self._force_quit = False
+        self._scan_running = False
+        self.duplicate_scan_progress.connect(self._on_duplicate_progress)
+        self.duplicate_scan_results.connect(self._on_duplicate_results)
+        self.duplicate_scan_finished.connect(self._on_duplicate_scan_finished)
         
         # Load icon if available
         icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mfo.ico")
@@ -102,6 +112,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         
         # Setup UI
         self.setup_ui()
+        self.setup_tray()
     
     def is_system_dark_mode(self):
         """Check if system is using dark mode (Windows)"""
@@ -123,7 +134,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         else:
             style_path = os.path.join(base_path, "style_light.qss")
         if os.path.exists(style_path):
-            with open(style_path, "r") as f:
+            with open(style_path, "r", encoding="utf-8") as f:
                 self.setStyleSheet(f.read())
         else:
             self.setStyleSheet("")  # fallback: no style
@@ -132,12 +143,12 @@ class MessyFileOrganizerGUI(QMainWindow):
         if not os.path.exists(self.config_path):
             self.create_default_config()
         try:
-            with open(self.config_path, 'r') as file:
+            with open(self.config_path, 'r', encoding='utf-8') as file:
                 self.config = json.load(file)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load configuration file: {e}")
             self.create_default_config()
-            with open(self.config_path, 'r') as file:
+            with open(self.config_path, 'r', encoding='utf-8') as file:
                 self.config = json.load(file)
     
     def create_default_config(self):
@@ -182,7 +193,7 @@ class MessyFileOrganizerGUI(QMainWindow):
             "retry_delay": 2,
             "icon_path": "mfo.png"
         }
-        with open(self.config_path, 'w') as file:
+        with open(self.config_path, 'w', encoding='utf-8') as file:
             json.dump(default_config, file, indent=4)
         print(f"Default configuration file created at: {self.config_path}")
     
@@ -220,7 +231,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         save_button = QPushButton("Save")
         save_button.clicked.connect(self.save_config)
         cancel_button = QPushButton("Cancel")
-        cancel_button.clicked.connect(self.close)
+        cancel_button.clicked.connect(self.quit_application)
         button_layout.addStretch()
         button_layout.addWidget(save_button)
         button_layout.addWidget(cancel_button)
@@ -656,10 +667,18 @@ class MessyFileOrganizerGUI(QMainWindow):
         time = self.time_edit.time()
         self.config["scheduled_organization"]["time"] = f"{time.hour():02d}:{time.minute():02d}"
 
-        # Save to file
+        # Save atomically: the watcher may read this file at any moment.
         try:
-            with open(self.config_path, 'w') as file:
-                json.dump(self.config, file, indent=4)
+            config_dir = os.path.dirname(self.config_path)
+            os.makedirs(config_dir, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=config_dir)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as file:
+                    json.dump(self.config, file, indent=4)
+                os.replace(temp_path, self.config_path)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
             QMessageBox.information(self, "Saved", "Configuration saved successfully.")
         except Exception as e:
             QMessageBox.critical(self, "Save Failed", str(e))
@@ -838,75 +857,141 @@ class MessyFileOrganizerGUI(QMainWindow):
     
     def scan_duplicates(self):
         """Scan for duplicate files in the organized folders"""
-        # Clear previous results
+        if self._scan_running:
+            QMessageBox.information(self, "Scan Running", "A duplicate scan is already running.")
+            return
+        self._scan_running = True
         self.duplicate_list.clear()
         self.duplicate_progress.setVisible(True)
         self.duplicate_progress.setValue(0)
 
-        # Start scanning in a separate thread to avoid freezing the UI
-        threading.Thread(target=self._scan_duplicates_thread, daemon=True).start()
-
-    def _scan_duplicates_thread(self):
-        """Background thread for duplicate scanning"""
-        import hashlib
-
-        # Get all folders to scan
+        # Work on a copy; the UI thread may rewrite self.config meanwhile.
         folders_to_scan = list(self.config["folders"].values())
+        threading.Thread(target=self._scan_duplicates_thread, args=(folders_to_scan,), daemon=True).start()
 
-        # Dictionary to store file hashes
-        file_hashes = defaultdict(list)
-        total_files = 0
-        processed_files = 0
+    @staticmethod
+    def _hash_file(file_path, chunk_size=1024 * 1024):
+        import hashlib
+        hasher = hashlib.md5()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(chunk_size), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
 
-        # First pass: count total files
-        for folder in folders_to_scan:
-            if os.path.exists(folder):
-                total_files += len([f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))])
+    def _scan_duplicates_thread(self, folders_to_scan):
+        """Background thread for duplicate scanning; never touches widgets directly."""
+        try:
+            file_hashes = defaultdict(list)
+            total_files = 0
+            processed_files = 0
 
-        # Second pass: compute hashes
-        for folder in folders_to_scan:
-            if os.path.exists(folder):
-                for fname in os.listdir(folder):
+            for folder in folders_to_scan:
+                try:
+                    if os.path.isdir(folder):
+                        total_files += len([f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))])
+                except OSError:
+                    continue
+
+            last_progress = -1
+            for folder in folders_to_scan:
+                try:
+                    file_names = os.listdir(folder) if os.path.isdir(folder) else []
+                except OSError:
+                    continue
+                for fname in file_names:
                     fpath = os.path.join(folder, fname)
-                    if os.path.isfile(fpath):
-                        try:
-                            with open(fpath, "rb") as f:
-                                file_hash = hashlib.md5(f.read()).hexdigest()
-                            file_hashes[file_hash].append(fpath)
-                        except Exception:
-                            continue
-                        processed_files += 1
-                        progress = int((processed_files / total_files) * 100) if total_files else 0
-                        self.duplicate_progress.setValue(progress)
+                    if not os.path.isfile(fpath):
+                        continue
+                    try:
+                        file_hash = self._hash_file(fpath)
+                    except OSError:
+                        continue
+                    file_hashes[file_hash].append(fpath)
+                    processed_files += 1
+                    progress = int((processed_files / total_files) * 100) if total_files else 0
+                    if progress != last_progress:
+                        last_progress = progress
+                        self.duplicate_scan_progress.emit(progress)
 
-        # Find duplicates (files with the same hash)
-        duplicates = {hash_val: paths for hash_val, paths in file_hashes.items() if len(paths) > 1}
+            duplicates = [paths for paths in file_hashes.values() if len(paths) > 1]
+            lines = ["Duplicates: " + ", ".join(paths) for paths in duplicates]
+            self.duplicate_scan_results.emit(lines or ["No duplicates found."])
+        except Exception as e:
+            self.duplicate_scan_results.emit([f"Scan failed: {e}"])
+        finally:
+            self.duplicate_scan_finished.emit()
 
-        # Update the UI with results
-        if duplicates:
-            for paths in duplicates.values():
-                self.duplicate_list.addItem("Duplicates: " + ", ".join(paths))
-        else:
-            self.duplicate_list.addItem("No duplicates found.")
+    def _on_duplicate_progress(self, value):
+        try:
+            self.duplicate_progress.setValue(value)
+        except RuntimeError:
+            pass
 
-        # Hide progress bar when done
-        self.duplicate_progress.setVisible(False)
+    def _on_duplicate_results(self, lines):
+        try:
+            for line in lines:
+                self.duplicate_list.addItem(line)
+        except RuntimeError:
+            pass
+
+    def _on_duplicate_scan_finished(self):
+        self._scan_running = False
+        try:
+            self.duplicate_progress.setVisible(False)
+        except RuntimeError:
+            pass
+
+    def setup_tray(self):
+        """Create a tray icon so closing the window can't strand the app."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = self.style().standardIcon(self.style().SP_FileIcon)
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip("Messy File Organizer")
+        menu = QMenu()
+        open_action = menu.addAction("Open Settings")
+        open_action.triggered.connect(self.show_from_tray)
+        menu.addSeparator()
+        quit_action = menu.addAction("Quit")
+        quit_action.triggered.connect(self.quit_application)
+        self.tray_icon.setContextMenu(menu)
+        self.tray_icon.activated.connect(self.tray_activated)
+        self.tray_icon.show()
+
+    def tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.show_from_tray()
+
+    def show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self):
+        self._force_quit = True
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+        QApplication.instance().quit()
 
     def closeEvent(self, event):
-        minimize_to_tray = self.config.get("minimize_to_tray", True)
-        if minimize_to_tray:
+        if getattr(self, "_force_quit", False):
+            event.accept()
+            return
+        if hasattr(self, "minimize_to_tray_checkbox"):
+            minimize_to_tray = self.minimize_to_tray_checkbox.isChecked()
+        else:
+            minimize_to_tray = self.config.get("minimize_to_tray", True)
+        if minimize_to_tray and self.tray_icon is not None:
             event.ignore()
             self.hide()
-            # Optional: Show a notification or message
-            try:
-                from plyer import notification
-                notification.notify(
-                    title="Messy File Organizer",
-                    message="Application minimized to tray. Right-click the tray icon to exit.",
-                    timeout=5
-                )
-            except Exception:
-                pass
+            self.tray_icon.showMessage(
+                "Messy File Organizer",
+                "Still running in the system tray. Use the tray icon to reopen or quit.",
+                QSystemTrayIcon.Information,
+                3000
+            )
         else:
             event.accept()
 

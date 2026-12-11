@@ -13,8 +13,8 @@ import argparse
 import platform
 import sys
 import subprocess
-from time import sleep
-from threading import Thread
+from time import sleep, monotonic
+from threading import Thread, Lock
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from pystray import Icon, Menu, MenuItem
@@ -23,6 +23,9 @@ from plyer import notification
 import winreg as reg
 import tkinter as tk
 from tkinter import messagebox
+
+# Suffixes used while a download is still being written.
+TEMP_EXTENSIONS = {'.tmp', '.part', '.crdownload', '.download', '.opdownload', '.partial'}
 
 class FileOrganizer:
     def __init__(self, args):
@@ -39,8 +42,12 @@ class FileOrganizer:
         self.logger = self.configure_logging()
         self.backup_config()
         self.create_folders()
-        self.monitoring = True
+        self.monitoring = False
         self.observer = None
+        self.observer_thread = None
+        self.config_observer = None
+        self.config_observer_thread = None
+        self.move_lock = Lock()
         self.event_handler = DownloadEventHandler(self)
         self.icon_path = self.config.get("icon_path", "mfo.png")
 
@@ -69,11 +76,17 @@ class FileOrganizer:
         if not os.path.exists(self.config_path):
             self.create_default_config()
         try:
-            with open(self.config_path, 'r') as file:
-                self.config = json.load(file)
+            with open(self.config_path, 'r', encoding='utf-8') as file:
+                config = json.load(file)
         except Exception as e:
-            print(f"Failed to load configuration file: {e}")
-            sys.exit(1)
+            if not hasattr(self, 'config'):
+                print(f"Failed to load configuration file: {e}")
+                sys.exit(1)
+            # Keep the last good config instead of dying on a partial write.
+            print(f"Failed to reload configuration file, keeping previous settings: {e}")
+            return False
+        self.config = config
+        return True
 
     def create_default_config(self):
         user_home = os.path.expanduser("~")
@@ -107,7 +120,7 @@ class FileOrganizer:
             "retry_delay": 2,
             "icon_path": "mfo.png"  # Add your icon path here
         }
-        with open(self.config_path, 'w') as file:
+        with open(self.config_path, 'w', encoding='utf-8') as file:
             json.dump(default_config, file, indent=4)
         print(f"Default configuration file created at: {self.config_path}")
 
@@ -132,83 +145,165 @@ class FileOrganizer:
             counter += 1
         return new_file_path
 
-    def move_file(self, file_path):
+    def is_temporary_file(self, file_path):
+        """True while a file is still a partial or temporary download."""
         _, extension = os.path.splitext(file_path)
-        if extension == '.tmp' and '.part' or file_path.endswith('~'):
+        return extension.lower() in TEMP_EXTENSIONS or file_path.endswith('~')
+
+    def wait_for_file_ready(self, file_path, stable_checks=3, interval=1):
+        """Wait until the file stops growing so partial downloads are never moved."""
+        last_size = -1
+        stable = 0
+        while True:
+            if not os.path.exists(file_path):
+                return False
+            try:
+                size = os.path.getsize(file_path)
+            except OSError:
+                return False
+            if size == last_size:
+                stable += 1
+                if stable >= stable_checks:
+                    return True
+            else:
+                stable = 0
+                last_size = size
+            sleep(interval)
+
+    def move_file(self, file_path):
+        if self.is_temporary_file(file_path):
             self.logger.info(f"Ignored temporary file: {file_path}")
             return
 
-        destination = self.config['folders']['Other']
+        if not self.wait_for_file_ready(file_path):
+            return
+
+        _, extension = os.path.splitext(file_path)
+        extension = extension.lower()
+
+        destination = self.config['folders'].get('Other', '')
         category = 'Other'
 
         for ext, folder in self.config.get('default_folder_mappings', {}).items():
-            if extension == ext:
+            if extension == ext.lower():
                 destination = self.config['folders'].get(folder, destination)
                 category = folder
                 break
 
         for cat, extensions in self.config['file_types'].items():
-            if extension in extensions:
-                destination = self.config['folders'][cat]
+            if extension in [ext.lower() for ext in extensions]:
+                destination = self.config['folders'].get(cat, destination)
                 category = cat
                 break
 
+        if not destination:
+            self.logger.error(f"No destination folder configured, cannot organize: {file_path}")
+            return
+
+        if os.path.abspath(destination) == os.path.dirname(os.path.abspath(file_path)):
+            self.logger.error(f"Destination for {file_path} is its own folder, skipping to avoid a move loop.")
+            return
+
+        try:
+            os.makedirs(destination, exist_ok=True)
+        except OSError as e:
+            self.logger.error(f"Cannot create destination folder {destination}: {e}")
+            return
+
+        retry_attempts = self.config.get('retry_attempts', 3)
+        retry_delay = self.config.get('retry_delay', 2)
         attempts = 0
-        while attempts < self.config['retry_attempts']:
-            try:
-                unique_file_path = self.get_unique_file_path(destination, os.path.basename(file_path))
-                shutil.move(file_path, unique_file_path)
-                self.logger.info(f"Moved file: {file_path} to {unique_file_path}")
-                if self.config['notifications']:
-                    notification.notify(
-                        title="File Moved",
-                        message=f"File: {os.path.basename(file_path)}\nCategory: {category}\nDestination: {unique_file_path}",
-                        timeout=10
-                    )
-                break
-            except FileNotFoundError:
-                attempts += 1
-                self.logger.warning(f"File not found: {file_path}. Attempt {attempts} of {self.config['retry_attempts']}. Retrying...")
-                sleep(self.config['retry_delay'])
-            except Exception as e:
-                self.logger.error(f"Failed to move file: {file_path}. Attempt {attempts} of {self.config['retry_attempts']}. Reason: {e}")
-                sleep(self.config['retry_delay'])
-        else:
+        moved_to = None
+        with self.move_lock:
+            while attempts < retry_attempts:
+                try:
+                    unique_file_path = self.get_unique_file_path(destination, os.path.basename(file_path))
+                    shutil.move(file_path, unique_file_path)
+                    moved_to = unique_file_path
+                    self.logger.info(f"Moved file: {file_path} to {unique_file_path}")
+                    break
+                except FileNotFoundError:
+                    attempts += 1
+                    self.logger.warning(f"File not found: {file_path}. Attempt {attempts} of {retry_attempts}. Retrying...")
+                    sleep(retry_delay)
+                except Exception as e:
+                    attempts += 1
+                    self.logger.error(f"Failed to move file: {file_path}. Attempt {attempts} of {retry_attempts}. Reason: {e}")
+                    sleep(retry_delay)
+        if moved_to is None:
             self.logger.error(f"Exhausted all retry attempts for file: {file_path}")
+            return
+
+        if moved_to and self.config.get('notifications', True):
+            try:
+                notification.notify(
+                    title="File Moved",
+                    message=f"File: {os.path.basename(file_path)}\nCategory: {category}\nDestination: {moved_to}",
+                    timeout=10
+                )
+            except Exception as e:
+                self.logger.error(f"Failed to show move notification: {e}")
 
     def start_monitoring(self):
+        if self.monitoring:
+            return
+
+        downloads_folder = self.config.get('downloads_folder')
+        if not downloads_folder or not os.path.isdir(downloads_folder):
+            self.logger.error(f"Downloads folder does not exist: {downloads_folder}")
+            return
+
         self.observer = Observer()
-        self.observer.schedule(self.event_handler, self.config['downloads_folder'], recursive=False)
+        self.observer.schedule(self.event_handler, downloads_folder, recursive=False)
         self.observer_thread = Thread(target=self.observer.start)
         self.observer_thread.daemon = True
         self.observer_thread.start()
-        self.logger.info(f"Monitoring Downloads folder for new files: {self.config['downloads_folder']}")
 
+        config_dir = os.path.dirname(os.path.abspath(self.config_path))
+        os.makedirs(config_dir, exist_ok=True)
         self.config_observer = Observer()
         self.config_event_handler = ConfigEventHandler(self)
-        self.config_observer.schedule(self.config_event_handler, os.path.dirname(self.config_path), recursive=False)
+        self.config_observer.schedule(self.config_event_handler, config_dir, recursive=False)
         self.config_observer_thread = Thread(target=self.config_observer.start)
         self.config_observer_thread.daemon = True
         self.config_observer_thread.start()
+
+        self.monitoring = True
+        self.logger.info(f"Monitoring Downloads folder for new files: {downloads_folder}")
         self.logger.info(f"Monitoring configuration file for changes: {self.config_path}")
 
     def stop_monitoring(self):
         if self.observer is not None:
             self.observer.stop()
-            self.observer_thread.join()
+            if self.observer_thread is not None:
+                self.observer_thread.join()
+            self.observer = None
+            self.observer_thread = None
         if self.config_observer is not None:
             self.config_observer.stop()
-            self.config_observer_thread.join()
+            if self.config_observer_thread is not None:
+                self.config_observer_thread.join()
+            self.config_observer = None
+            self.config_observer_thread = None
+        self.monitoring = False
 
     def reload_config(self):
-        self.load_config()
-        self.create_folders()
+        if not self.load_config():
+            return
+        try:
+            self.create_folders()
+        except Exception as e:
+            self.logger.error(f"Failed to create configured folders: {e}")
         self.logger.info("Configuration reloaded.")
-        notification.notify(
-            title="Messy File Organizer",
-            message="Configuration reloaded successfully.",
-            timeout=10
-        )
+        if self.config.get('notifications', True):
+            try:
+                notification.notify(
+                    title="Messy File Organizer",
+                    message="Configuration reloaded successfully.",
+                    timeout=10
+                )
+            except Exception as e:
+                self.logger.error(f"Failed to show reload notification: {e}")
 
     def enable_autostart(self):
         if platform.system() == 'Windows':
@@ -320,14 +415,17 @@ class FileOrganizer:
     def toggle_monitoring(self, icon, item):
         if self.monitoring:
             self.stop_monitoring()
-            self.monitoring = False
             self.logger.info("Monitoring paused.")
         else:
             self.start_monitoring()
-            self.monitoring = True
-            self.logger.info("Monitoring resumed.")
-        
+            if self.monitoring:
+                self.logger.info("Monitoring resumed.")
+
         self.icon.menu = self.create_menu()
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
 
     def stop(self, icon, item):
         self.stop_monitoring()
@@ -338,19 +436,74 @@ class FileOrganizer:
 class ConfigEventHandler(FileSystemEventHandler):
     def __init__(self, organizer):
         self.organizer = organizer
+        self._last_reload = 0
+
+    def _is_config_file(self, path):
+        try:
+            return os.path.abspath(path) == os.path.abspath(self.organizer.config_path)
+        except Exception:
+            return False
+
+    def _reload(self):
+        now = monotonic()
+        if now - self._last_reload < 1:
+            return
+        self._last_reload = now
+        self.organizer.reload_config()
 
     def on_modified(self, event):
-        if event.src_path == self.organizer.config_path:
-            self.organizer.reload_config()
+        if not event.is_directory and self._is_config_file(event.src_path):
+            self._reload()
+
+    def on_created(self, event):
+        if not event.is_directory and self._is_config_file(event.src_path):
+            self._reload()
+
+    def on_moved(self, event):
+        if not event.is_directory and self._is_config_file(event.dest_path):
+            self._reload()
 
 class DownloadEventHandler(FileSystemEventHandler):
     def __init__(self, organizer):
         self.organizer = organizer
+        self._pending = set()
+        self._lock = Lock()
+        self._downloads_folder = os.path.abspath(organizer.config.get('downloads_folder', ''))
+
+    def _is_in_downloads_folder(self, path):
+        # Category folders live inside Downloads; moves into them must not be
+        # treated as new downloads or they would be organized twice.
+        return os.path.dirname(os.path.abspath(path)) == self._downloads_folder
+
+    def _schedule(self, path):
+        if not path:
+            return
+        path = os.path.abspath(path)
+        if not self._is_in_downloads_folder(path):
+            return
+        with self._lock:
+            if path in self._pending:
+                return
+            self._pending.add(path)
+        Thread(target=self._process, args=(path,), daemon=True).start()
+
+    def _process(self, path):
+        try:
+            self.organizer.move_file(path)
+        except Exception:
+            self.organizer.logger.exception(f"Unexpected error organizing: {path}")
+        finally:
+            with self._lock:
+                self._pending.discard(path)
 
     def on_created(self, event):
         if not event.is_directory:
-            sleep(5)
-            self.organizer.move_file(event.src_path)
+            self._schedule(event.src_path)
+
+    def on_moved(self, event):
+        # Browsers often download to a temporary name and rename when finished.
+        if not event.is_directory:
+            self._schedule(event.dest_path)
 
 def main(args=None):
     if args is None:
