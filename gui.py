@@ -130,8 +130,8 @@ class MessyFileOrganizerGUI(QMainWindow):
         
         # Initialize theme settings
         self.settings = QSettings("MessyFileOrganizer", "AppSettings")
-        self._use_system_theme = self._setting_bool("use_system_theme", True)
-        dark_default = self.is_system_dark_mode() if self._use_system_theme else False
+        self._use_system_theme = self._setting_bool("use_system_theme", False)
+        dark_default = self.is_system_dark_mode() if self._use_system_theme else True
         self.dark_mode = self._setting_bool("dark_mode", dark_default)
         
         # Load or create config
@@ -236,8 +236,8 @@ class MessyFileOrganizerGUI(QMainWindow):
         root.addWidget(self._build_header())
 
         body = QHBoxLayout()
-        body.setContentsMargins(24, 20, 24, 8)
-        body.setSpacing(20)
+        body.setContentsMargins(16, 14, 16, 6)
+        body.setSpacing(14)
         body.addWidget(self._build_sidebar())
 
         self.pages = QStackedWidget()
@@ -266,12 +266,12 @@ class MessyFileOrganizerGUI(QMainWindow):
         header = QWidget()
         header.setObjectName("Header")
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(10)
 
         icon_label = QLabel()
         icon_label.setObjectName("AppIcon")
-        pixmap = self.windowIcon().pixmap(40, 40)
+        pixmap = self.windowIcon().pixmap(28, 28)
         if not pixmap.isNull():
             icon_label.setPixmap(pixmap)
         layout.addWidget(icon_label)
@@ -302,7 +302,7 @@ class MessyFileOrganizerGUI(QMainWindow):
     def _build_sidebar(self):
         sidebar = QWidget()
         sidebar.setObjectName("SidebarPanel")
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(176)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -316,7 +316,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         for label in ("General", "Categories", "Extensions", "Statistics", "Tools", "Advanced"):
             item = QListWidgetItem(label)
-            item.setSizeHint(QSize(0, 40))
+            item.setSizeHint(QSize(0, 34))
             self.nav.addItem(item)
         layout.addWidget(self.nav)
         layout.addStretch()
@@ -326,7 +326,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         footer = QWidget()
         footer.setObjectName("Footer")
         layout = QHBoxLayout(footer)
-        layout.setContentsMargins(24, 10, 24, 18)
+        layout.setContentsMargins(16, 8, 16, 12)
 
         hint = QLabel("Settings are stored locally in your config file.")
         hint.setObjectName("Hint")
@@ -349,8 +349,8 @@ class MessyFileOrganizerGUI(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 8, 8)
-        layout.setSpacing(16)
+        layout.setContentsMargins(0, 0, 6, 6)
+        layout.setSpacing(12)
         scroll.setWidget(content)
         return scroll, layout
 
@@ -367,8 +367,8 @@ class MessyFileOrganizerGUI(QMainWindow):
         card = QFrame()
         card.setObjectName("Card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(20, 18, 20, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(10)
 
         title_label = QLabel(title)
         title_label.setObjectName("CardTitle")
