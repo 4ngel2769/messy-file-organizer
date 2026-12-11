@@ -133,7 +133,7 @@ If you prefer to run the application directly from source code, follow these ste
 Make sure you have the necessary libraries installed in your environment:
 
 ```bash
-pip install PyQt5 pillow watchdog plyer
+pip install PyQt5 pillow watchdog plyer pystray
 ```
 
 Clone and enter the repository:
@@ -152,7 +152,7 @@ pip install -r requirements.txt
 View available command line options:
 
 ```bash
-python gui.py --help
+python messy_organizer.py --help
 ```
 
 Start the application with the graphical interface:

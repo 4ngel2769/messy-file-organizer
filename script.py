@@ -37,6 +37,57 @@ except ImportError:  # tkinter is an optional system package on Linux
 # Suffixes used while a download is still being written.
 TEMP_EXTENSIONS = {'.tmp', '.part', '.crdownload', '.download', '.opdownload', '.partial'}
 
+
+class OrganizerLock:
+    """Cross-process lock so two organizers don't fight over one folder."""
+
+    def __init__(self, path):
+        self.path = path
+        self.file = None
+
+    def acquire(self):
+        if self.file is not None:
+            return True
+        file = None
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            file = open(self.path, "a+")
+            if os.name == "nt":
+                import msvcrt
+                file.seek(0, os.SEEK_END)
+                if file.tell() == 0:
+                    file.write("0")
+                    file.flush()
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.file = file
+            return True
+        except OSError:
+            if file is not None:
+                file.close()
+            return False
+
+    def release(self):
+        if self.file is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            self.file.close()
+            self.file = None
+
+
 class FileOrganizer:
     def __init__(self, args):
         self.args = args
@@ -57,6 +108,8 @@ class FileOrganizer:
         self.observer_thread = None
         self.config_observer = None
         self.config_observer_thread = None
+        self.instance_lock = OrganizerLock(os.path.join(config_dir, "organizer.lock"))
+        self.start_error = None
         self.move_lock = Lock()
         self.event_handler = DownloadEventHandler(self)
         self.icon_path = self.config.get("icon_path", "mfo.png")
@@ -223,11 +276,34 @@ class FileOrganizer:
             except Exception as e:
                 self.logger.error(f"Failed to show move notification: {e}")
 
+    def organize_existing_files(self):
+        """Queue every file currently sitting in the downloads folder."""
+        downloads_folder = self.config.get('downloads_folder')
+        if not downloads_folder or not os.path.isdir(downloads_folder):
+            return 0
+        try:
+            names = os.listdir(downloads_folder)
+        except OSError:
+            return 0
+        count = 0
+        for name in names:
+            path = os.path.join(downloads_folder, name)
+            if os.path.isfile(path):
+                Thread(target=self.move_file, args=(path,), daemon=True).start()
+                count += 1
+        return count
+
     def _start_downloads_observer(self):
         downloads_folder = self.config.get('downloads_folder')
         if not downloads_folder or not os.path.isdir(downloads_folder):
-            self.logger.error(f"Downloads folder does not exist: {downloads_folder}")
+            self.start_error = f"Downloads folder does not exist: {downloads_folder}"
+            self.logger.error(self.start_error)
             return False
+        if not self.instance_lock.acquire():
+            self.start_error = "Another Messy File Organizer is already watching this folder."
+            self.logger.error(self.start_error)
+            return False
+        self.start_error = None
         self.event_handler.set_downloads_folder(downloads_folder)
         self.observer = Observer()
         self.observer.schedule(self.event_handler, downloads_folder, recursive=False)
@@ -243,6 +319,7 @@ class FileOrganizer:
                 self.observer_thread.join()
             self.observer = None
             self.observer_thread = None
+        self.instance_lock.release()
 
     def start_monitoring(self):
         if self.monitoring:
