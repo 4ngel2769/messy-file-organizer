@@ -2,10 +2,12 @@ import os
 import sys
 import json
 import shutil
+import subprocess
 import tempfile
 import threading
 from collections import defaultdict
 from types import SimpleNamespace
+from autostart import is_autostart_enabled, set_autostart as apply_autostart
 from config_utils import default_config, normalize_config
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog,
@@ -17,9 +19,6 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QStackedWidget)
 from PyQt5.QtCore import Qt, QSize, QSettings, QDateTime, QTime, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QFontDatabase
-
-AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-AUTOSTART_NAME = "MessyFileOrganizer"
 
 class NewCategoryDialog(QDialog):
     def __init__(self, downloads_folder, parent=None):
@@ -160,16 +159,30 @@ class MessyFileOrganizerGUI(QMainWindow):
         return str(value).lower() == "true"
 
     def is_system_dark_mode(self):
-        """Check if system is using dark mode (Windows)"""
+        """Best-effort check of the desktop's dark-mode preference."""
+        if os.name == "nt":
+            try:
+                import winreg
+                registry = winreg.ConnectRegistry(None, winreg.HKEY_CURRENT_USER)
+                key = winreg.OpenKey(registry, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+                value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return value == 0  # 0 means dark mode is enabled
+            except Exception:
+                return False
         try:
-            # For Windows
-            import winreg
-            registry = winreg.ConnectRegistry(None, winreg.HKEY_CURRENT_USER)
-            key = winreg.OpenKey(registry, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-            return value == 0  # 0 means dark mode is enabled
+            result = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                capture_output=True, text=True, timeout=2
+            )
+            if "dark" in (result.stdout or "").lower():
+                return True
+            result = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                capture_output=True, text=True, timeout=2
+            )
+            return "dark" in (result.stdout or "").lower()
         except Exception:
-            return False  # Default to light mode if we can't determine
+            return False
         
     def load_stylesheet(self):
         """Load and apply the application stylesheet based on theme"""
@@ -188,7 +201,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         if not os.path.exists(self.config_path):
             self.create_default_config()
         try:
-            with open(self.config_path, 'r', encoding='utf-8') as file:
+            with open(self.config_path, 'r', encoding='utf-8-sig') as file:
                 raw_config = json.load(file)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load configuration file: {e}")
@@ -198,7 +211,7 @@ class MessyFileOrganizerGUI(QMainWindow):
             except Exception:
                 corrupt_path = None
             self.create_default_config()
-            with open(self.config_path, 'r', encoding='utf-8') as file:
+            with open(self.config_path, 'r', encoding='utf-8-sig') as file:
                 raw_config = json.load(file)
             if corrupt_path:
                 QMessageBox.information(self, "Configuration Reset",
@@ -481,9 +494,9 @@ class MessyFileOrganizerGUI(QMainWindow):
         layout.addWidget(appearance_card)
 
         startup_card, startup_layout = self._card("Startup", "Launch the app automatically when you sign in.")
-        self.autostart_checkbox = QCheckBox("Start with Windows")
-        self.autostart_checkbox.setChecked(self.is_autostart_enabled())
-        self.autostart_checkbox.setEnabled(os.name == "nt")
+        self.autostart_checkbox = QCheckBox("Start when I sign in")
+        self.autostart_checkbox.setChecked(is_autostart_enabled())
+        self.autostart_checkbox.setEnabled(os.name == "nt" or sys.platform.startswith("linux"))
         self.autostart_checkbox.toggled.connect(self.set_autostart)
         startup_layout.addWidget(self.autostart_checkbox)
         layout.addWidget(startup_card)
@@ -506,34 +519,11 @@ class MessyFileOrganizerGUI(QMainWindow):
         if not self.system_theme_checkbox.isChecked():
             self.change_theme(checked)
 
-    def is_autostart_enabled(self):
-        if os.name != "nt":
-            return False
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
-                winreg.QueryValueEx(key, AUTOSTART_NAME)
-                return True
-        except OSError:
-            return False
-
     def set_autostart(self, enabled):
-        if os.name != "nt":
-            return
         try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                if enabled:
-                    if getattr(sys, "frozen", False):
-                        command = f'"{sys.executable}"'
-                    else:
-                        command = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
-                    winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, command)
-                else:
-                    try:
-                        winreg.DeleteValue(key, AUTOSTART_NAME)
-                    except FileNotFoundError:
-                        pass
+            if not apply_autostart(enabled):
+                QMessageBox.warning(self, "Startup setting",
+                                    "Starting with the system isn't supported on this platform.")
         except OSError as e:
             QMessageBox.warning(self, "Startup setting", f"Could not update the startup entry:\n{e}")
     

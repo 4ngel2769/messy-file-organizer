@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Messy File Organizer
+Comment=Keep your Downloads folder tidy
+Exec=MessyFileOrganizer
+Icon=messy-file-organizer
+Terminal=false
+Categories=Utility;FileTools;

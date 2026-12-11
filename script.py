@@ -20,12 +20,8 @@ from watchdog.events import FileSystemEventHandler
 from pystray import Icon, Menu, MenuItem
 from PIL import Image, ImageDraw
 from plyer import notification
+from autostart import set_autostart
 from config_utils import default_config, normalize_config
-
-try:
-    import winreg as reg
-except ImportError:  # not available outside Windows
-    reg = None
 
 try:
     import tkinter as tk
@@ -115,8 +111,13 @@ class FileOrganizer:
         self.icon_path = self.config.get("icon_path", "mfo.png")
 
     def create_image(self):
-        if os.path.isfile(self.icon_path):
-            return Image.open(self.icon_path)
+        icon_path = self.icon_path
+        if not os.path.isabs(icon_path):
+            bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), icon_path)
+            if os.path.exists(bundled):
+                icon_path = bundled
+        if os.path.isfile(icon_path):
+            return Image.open(icon_path)
         else:
             width, height = 64, 64
             image = Image.new('RGB', (width, height), (0, 0, 0))
@@ -139,7 +140,7 @@ class FileOrganizer:
         if not os.path.exists(self.config_path):
             self.create_default_config()
         try:
-            with open(self.config_path, 'r', encoding='utf-8') as file:
+            with open(self.config_path, 'r', encoding='utf-8-sig') as file:
                 config = normalize_config(json.load(file))
         except Exception as e:
             if not hasattr(self, 'config'):
@@ -374,47 +375,40 @@ class FileOrganizer:
                 self.logger.error(f"Failed to show reload notification: {e}")
 
     def enable_autostart(self):
-        if platform.system() == 'Windows' and reg is not None:
-            pth = os.path.dirname(os.path.realpath(__file__))
-            s_name = "MessyFileOrganizer"
-            address = os.path.join(pth, "MessyFileOrganizer.exe")
-
-            key = reg.HKEY_CURRENT_USER
-            key_value = r'Software\Microsoft\Windows\CurrentVersion\Run'
-
-            open = reg.OpenKey(key, key_value, 0, reg.KEY_ALL_ACCESS)
-            reg.SetValueEx(open, s_name, 0, reg.REG_SZ, address)
-            reg.CloseKey(open)
-            self.logger.info("Application set to auto-start on login.")
+        try:
+            if not set_autostart(True):
+                self.logger.warning("Auto-start is not supported on this platform.")
+                return
+        except OSError as e:
+            self.logger.error(f"Could not enable auto-start: {e}")
+            return
+        self.logger.info("Application set to auto-start on login.")
+        try:
             notification.notify(
                 title="Messy File Organizer",
                 message="Application set to auto-start on login.",
                 timeout=10
             )
-        else:
-            self.logger.warning("Auto-start functionality is only available on Windows.")
+        except Exception as e:
+            self.logger.error(f"Failed to show auto-start notification: {e}")
 
     def disable_autostart(self):
-        if platform.system() == 'Windows' and reg is not None:
-            s_name = "MessyFileOrganizer"
-
-            key = reg.HKEY_CURRENT_USER
-            key_value = r'Software\Microsoft\Windows\CurrentVersion\Run'
-
-            try:
-                open = reg.OpenKey(key, key_value, 0, reg.KEY_ALL_ACCESS)
-                reg.DeleteValue(open, s_name)
-                reg.CloseKey(open)
-                self.logger.info("Application auto-start disabled.")
-                notification.notify(
-                    title="Messy File Organizer",
-                    message="Application auto-start disabled.",
-                    timeout=10
-                )
-            except FileNotFoundError:
-                self.logger.warning("Auto-start entry not found.")
-        else:
-            self.logger.warning("Auto-start functionality is only available on Windows.")
+        try:
+            if not set_autostart(False):
+                self.logger.warning("Auto-start is not supported on this platform.")
+                return
+        except OSError as e:
+            self.logger.error(f"Could not disable auto-start: {e}")
+            return
+        self.logger.info("Application auto-start disabled.")
+        try:
+            notification.notify(
+                title="Messy File Organizer",
+                message="Application auto-start disabled.",
+                timeout=10
+            )
+        except Exception as e:
+            self.logger.error(f"Failed to show auto-start notification: {e}")
 
     def view_log(self, icon, item):
         log_file_path = self.args.log_file_path
