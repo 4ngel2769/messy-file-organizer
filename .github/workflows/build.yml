@@ -36,6 +36,7 @@ jobs:
           mkdir -p package
           cp dist/MessyFileOrganizer package/
           cp packaging/messy-file-organizer.desktop package/
+          cp packaging/install-linux.sh package/
           cp mfo.png package/messy-file-organizer.png
           tar -czf dist/MessyFileOrganizer-linux.tar.gz -C package .
 

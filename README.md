@@ -82,7 +82,7 @@ Or download the installer from the [latest release](https://github.com/4ngel2769
 
 ### Linux
 
-Download the AppImage from the [latest release](https://github.com/4ngel2769/messy-file-organizer/releases/latest) page.
+Download the Linux build from the [latest release](https://github.com/4ngel2769/messy-file-organizer/releases/latest) page, extract it and run `./install-linux.sh`.
 
 ## Using the GUI
 
@@ -188,7 +188,6 @@ The self-contained executable is written to `dist\MessyFileOrganizer.exe`. You c
 The binary is written to `dist/MessyFileOrganizer`. Install it for the current user with:
 
 ```bash
-chmod +x packaging/install-linux.sh
 ./packaging/install-linux.sh
 ```
 
