@@ -20,9 +20,19 @@ from watchdog.events import FileSystemEventHandler
 from pystray import Icon, Menu, MenuItem
 from PIL import Image, ImageDraw
 from plyer import notification
-import winreg as reg
-import tkinter as tk
-from tkinter import messagebox
+from config_utils import default_config, normalize_config
+
+try:
+    import winreg as reg
+except ImportError:  # not available outside Windows
+    reg = None
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+except ImportError:  # tkinter is an optional system package on Linux
+    tk = None
+    messagebox = None
 
 # Suffixes used while a download is still being written.
 TEMP_EXTENSIONS = {'.tmp', '.part', '.crdownload', '.download', '.opdownload', '.partial'}
@@ -77,7 +87,7 @@ class FileOrganizer:
             self.create_default_config()
         try:
             with open(self.config_path, 'r', encoding='utf-8') as file:
-                config = json.load(file)
+                config = normalize_config(json.load(file))
         except Exception as e:
             if not hasattr(self, 'config'):
                 print(f"Failed to load configuration file: {e}")
@@ -89,39 +99,8 @@ class FileOrganizer:
         return True
 
     def create_default_config(self):
-        user_home = os.path.expanduser("~")
-        downloads_folder = os.path.join(user_home, "Downloads")
-        default_config = {
-            "downloads_folder": downloads_folder,
-            "folders": {
-                "Documents": os.path.join(downloads_folder, "Documents"),
-                "Apps": os.path.join(downloads_folder, "Apps"),
-                "Images": os.path.join(downloads_folder, "Images"),
-                "Videos": os.path.join(downloads_folder, "Videos"),
-                "Archives": os.path.join(downloads_folder, "Archives"),
-                "Music": os.path.join(downloads_folder, "Music"),
-                "Other": os.path.join(downloads_folder, "Other")
-            },
-            "default_folder_mappings": {
-                ".md": "Documents",
-                ".json": "Documents",
-                ".log": "Logs"
-            },
-            "file_types": {
-                "Documents": [".pdf", ".docx", ".doc", ".txt", ".pptx", ".ppt", ".xlsx", ".xls"],
-                "Apps": [".exe", ".msi"],
-                "Images": [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"],
-                "Videos": [".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv"],
-                "Archives": [".zip", ".rar", ".tar.gz", ".tar.xz", ".gz", "7z", ".dmg", ".iso", ".pak", ".tar.gz", ".tgz", ".tar.Z", ".tar.bz2", ".tbz2", ".tar.lz", ".tlz", ".tar.xz", ".txz", ".tar.zst"],
-                "Music": [".mp3", ".wav", ".aac", ".flac", ".ogg"]
-            },
-            "notifications": True,
-            "retry_attempts": 3,
-            "retry_delay": 2,
-            "icon_path": "mfo.png"  # Add your icon path here
-        }
         with open(self.config_path, 'w', encoding='utf-8') as file:
-            json.dump(default_config, file, indent=4)
+            json.dump(default_config(), file, indent=4)
         print(f"Default configuration file created at: {self.config_path}")
 
     def backup_config(self):
@@ -244,20 +223,32 @@ class FileOrganizer:
             except Exception as e:
                 self.logger.error(f"Failed to show move notification: {e}")
 
-    def start_monitoring(self):
-        if self.monitoring:
-            return
-
+    def _start_downloads_observer(self):
         downloads_folder = self.config.get('downloads_folder')
         if not downloads_folder or not os.path.isdir(downloads_folder):
             self.logger.error(f"Downloads folder does not exist: {downloads_folder}")
-            return
-
+            return False
+        self.event_handler.set_downloads_folder(downloads_folder)
         self.observer = Observer()
         self.observer.schedule(self.event_handler, downloads_folder, recursive=False)
         self.observer_thread = Thread(target=self.observer.start)
         self.observer_thread.daemon = True
         self.observer_thread.start()
+        return True
+
+    def _stop_downloads_observer(self):
+        if self.observer is not None:
+            self.observer.stop()
+            if self.observer_thread is not None:
+                self.observer_thread.join()
+            self.observer = None
+            self.observer_thread = None
+
+    def start_monitoring(self):
+        if self.monitoring:
+            return
+        if not self._start_downloads_observer():
+            return
 
         config_dir = os.path.dirname(os.path.abspath(self.config_path))
         os.makedirs(config_dir, exist_ok=True)
@@ -269,16 +260,11 @@ class FileOrganizer:
         self.config_observer_thread.start()
 
         self.monitoring = True
-        self.logger.info(f"Monitoring Downloads folder for new files: {downloads_folder}")
+        self.logger.info(f"Monitoring Downloads folder for new files: {self.config.get('downloads_folder')}")
         self.logger.info(f"Monitoring configuration file for changes: {self.config_path}")
 
     def stop_monitoring(self):
-        if self.observer is not None:
-            self.observer.stop()
-            if self.observer_thread is not None:
-                self.observer_thread.join()
-            self.observer = None
-            self.observer_thread = None
+        self._stop_downloads_observer()
         if self.config_observer is not None:
             self.config_observer.stop()
             if self.config_observer_thread is not None:
@@ -288,8 +274,13 @@ class FileOrganizer:
         self.monitoring = False
 
     def reload_config(self):
+        previous_downloads = self.config.get('downloads_folder')
         if not self.load_config():
             return
+        if self.monitoring and self.config.get('downloads_folder') != previous_downloads:
+            self._stop_downloads_observer()
+            if not self._start_downloads_observer():
+                self.logger.error("Could not restart monitoring for the new downloads folder.")
         try:
             self.create_folders()
         except Exception as e:
@@ -306,7 +297,7 @@ class FileOrganizer:
                 self.logger.error(f"Failed to show reload notification: {e}")
 
     def enable_autostart(self):
-        if platform.system() == 'Windows':
+        if platform.system() == 'Windows' and reg is not None:
             pth = os.path.dirname(os.path.realpath(__file__))
             s_name = "MessyFileOrganizer"
             address = os.path.join(pth, "MessyFileOrganizer.exe")
@@ -327,7 +318,7 @@ class FileOrganizer:
             self.logger.warning("Auto-start functionality is only available on Windows.")
 
     def disable_autostart(self):
-        if platform.system() == 'Windows':
+        if platform.system() == 'Windows' and reg is not None:
             s_name = "MessyFileOrganizer"
 
             key = reg.HKEY_CURRENT_USER
@@ -387,6 +378,9 @@ class FileOrganizer:
         self.icon.run()
 
     def show_about(self, icon, item):
+        if tk is None or messagebox is None:
+            self.logger.warning("Cannot show the About dialog: tkinter is not available.")
+            return
         root = tk.Tk()
         root.withdraw()
         about_message = ("Messy File Organizer\n"
@@ -469,6 +463,10 @@ class DownloadEventHandler(FileSystemEventHandler):
         self._pending = set()
         self._lock = Lock()
         self._downloads_folder = os.path.abspath(organizer.config.get('downloads_folder', ''))
+
+    def set_downloads_folder(self, folder):
+        with self._lock:
+            self._downloads_folder = os.path.abspath(folder)
 
     def _is_in_downloads_folder(self, path):
         # Category folders live inside Downloads; moves into them must not be

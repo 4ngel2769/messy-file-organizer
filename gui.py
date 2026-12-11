@@ -5,6 +5,8 @@ import shutil
 import tempfile
 import threading
 from collections import defaultdict
+from types import SimpleNamespace
+from config_utils import default_config, normalize_config
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, 
                              QHBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog, 
                              QGroupBox, QFormLayout, QCheckBox, QSpinBox, QListWidget, 
@@ -81,6 +83,7 @@ class MessyFileOrganizerGUI(QMainWindow):
         self.setWindowTitle("Messy File Organizer")
         self.setMinimumSize(800, 600)
         self.tray_icon = None
+        self.organizer = None
         self._force_quit = False
         self._scan_running = False
         self.duplicate_scan_progress.connect(self._on_duplicate_progress)
@@ -113,6 +116,10 @@ class MessyFileOrganizerGUI(QMainWindow):
         # Setup UI
         self.setup_ui()
         self.setup_tray()
+        self.setup_organizer()
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown_organizer)
     
     def is_system_dark_mode(self):
         """Check if system is using dark mode (Windows)"""
@@ -144,57 +151,25 @@ class MessyFileOrganizerGUI(QMainWindow):
             self.create_default_config()
         try:
             with open(self.config_path, 'r', encoding='utf-8') as file:
-                self.config = json.load(file)
+                raw_config = json.load(file)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load configuration file: {e}")
+            corrupt_path = self.config_path + ".corrupt"
+            try:
+                shutil.copy(self.config_path, corrupt_path)
+            except Exception:
+                corrupt_path = None
             self.create_default_config()
             with open(self.config_path, 'r', encoding='utf-8') as file:
-                self.config = json.load(file)
+                raw_config = json.load(file)
+            if corrupt_path:
+                QMessageBox.information(self, "Configuration Reset",
+                                        f"A copy of the unreadable configuration was kept at:\n{corrupt_path}")
+        self.config = normalize_config(raw_config)
     
     def create_default_config(self):
-        user_home = os.path.expanduser("~")
-        downloads_folder = os.path.join(user_home, "Downloads")
-        default_config = {
-            "downloads_folder": downloads_folder,
-            "folders": {
-                "Documents": os.path.join(downloads_folder, "Documents"),
-                "Apps": os.path.join(downloads_folder, "Apps"),
-                "Images": os.path.join(downloads_folder, "Images"),
-                "Videos": os.path.join(downloads_folder, "Videos"),
-                "Archives": os.path.join(downloads_folder, "Archives"),
-                "Music": os.path.join(downloads_folder, "Music"),
-                "Other": os.path.join(downloads_folder, "Other")
-            },
-            "default_folder_mappings": {
-                ".md": "Documents",
-                ".json": "Documents",
-                ".log": "Documents"
-            },
-            "file_types": {
-                "Documents": [".pdf", ".docx", ".doc", ".txt", ".pptx", ".ppt", ".xlsx", ".xls"],
-                "Apps": [".exe", ".msi"],
-                "Images": [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"],
-                "Videos": [".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv"],
-                "Archives": [".zip", ".rar", ".tar.gz", ".tar.xz", ".gz", "7z", ".dmg", ".iso", ".pak", ".tar.gz", ".tgz", ".tar.Z", ".tar.bz2", ".tbz2", ".tar.lz", ".tlz", ".tar.xz", ".txz", ".tar.zst"],
-                "Music": [".mp3", ".wav", ".aac", ".flac", ".ogg"]
-            },
-            "notifications": True,
-            "minimize_to_tray": True,
-            "scheduled_organization": {
-                "enabled": False,
-                "frequency": "daily",
-                "time": "00:00"
-            },
-            "duplicate_detection": {
-                "enabled": False,
-                "action": "notify"  # notify, move, or delete
-            },
-            "retry_attempts": 3,
-            "retry_delay": 2,
-            "icon_path": "mfo.png"
-        }
         with open(self.config_path, 'w', encoding='utf-8') as file:
-            json.dump(default_config, file, indent=4)
+            json.dump(default_config(), file, indent=4)
         print(f"Default configuration file created at: {self.config_path}")
     
     def setup_ui(self):
@@ -239,6 +214,9 @@ class MessyFileOrganizerGUI(QMainWindow):
     
     def create_menu_bar(self):
         """Create the application menu bar"""
+        if getattr(self, "_menu_created", False):
+            return
+        self._menu_created = True
         menu_bar = self.menuBar()
         
         # View menu
@@ -293,6 +271,17 @@ class MessyFileOrganizerGUI(QMainWindow):
         downloads_layout.addWidget(self.downloads_folder_edit)
         downloads_layout.addWidget(browse_button)
         layout.addWidget(downloads_group)
+
+        # File organization section
+        monitoring_group = QGroupBox("File Organization")
+        monitoring_layout = QVBoxLayout(monitoring_group)
+        self.monitoring_checkbox = QCheckBox("Organize downloads automatically while the app is running")
+        self.monitoring_checkbox.setChecked(self.config.get("monitoring_enabled", True))
+        self.monitoring_checkbox.toggled.connect(self.apply_monitoring_setting)
+        monitoring_layout.addWidget(self.monitoring_checkbox)
+        self.monitoring_status = QLabel("")
+        monitoring_layout.addWidget(self.monitoring_status)
+        layout.addWidget(monitoring_group)
         
         # Notifications section
         notifications_group = QGroupBox("Notifications")
@@ -613,10 +602,21 @@ class MessyFileOrganizerGUI(QMainWindow):
                 QMessageBox.critical(self, "Restore Failed", str(e))
     
     def save_config(self):
+        downloads_folder = self.downloads_folder_edit.text().strip()
+        if not downloads_folder:
+            QMessageBox.warning(self, "Invalid Path", "The downloads folder cannot be empty.")
+            return
+        empty_categories = [category for category, edit in self.category_edits.items() if not edit.text().strip()]
+        if empty_categories:
+            QMessageBox.warning(self, "Invalid Path",
+                                "These category folders are empty: " + ", ".join(empty_categories))
+            return
+
         # Update config from UI
-        self.config["downloads_folder"] = self.downloads_folder_edit.text()
+        self.config["downloads_folder"] = downloads_folder
         self.config["notifications"] = self.notifications_checkbox.isChecked()
         self.config["minimize_to_tray"] = self.minimize_to_tray_checkbox.isChecked()
+        self.config["monitoring_enabled"] = self.monitoring_checkbox.isChecked()
 
         # Update category folders
         for category, edit in self.category_edits.items():
@@ -669,6 +669,7 @@ class MessyFileOrganizerGUI(QMainWindow):
 
         # Save atomically: the watcher may read this file at any moment.
         try:
+            self.config = normalize_config(self.config)
             config_dir = os.path.dirname(self.config_path)
             os.makedirs(config_dir, exist_ok=True)
             fd, temp_path = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=config_dir)
@@ -941,6 +942,44 @@ class MessyFileOrganizerGUI(QMainWindow):
         except RuntimeError:
             pass
 
+    def setup_organizer(self):
+        """Start the file watcher in this process when it is available."""
+        try:
+            from script import FileOrganizer
+        except Exception as e:
+            self.monitoring_checkbox.setEnabled(False)
+            self.monitoring_checkbox.setToolTip(f"File organizer unavailable: {e}")
+            self.monitoring_status.setText("File organizer unavailable")
+            return
+        args = SimpleNamespace(config=self.config_path, log_level="INFO", log_to_file=True)
+        try:
+            self.organizer = FileOrganizer(args)
+        except (Exception, SystemExit) as e:
+            self.organizer = None
+            self.monitoring_checkbox.setEnabled(False)
+            self.monitoring_checkbox.setToolTip(f"File organizer could not start: {e}")
+            self.monitoring_status.setText("File organizer could not start")
+            return
+        self.apply_monitoring_setting()
+
+    def apply_monitoring_setting(self, checked=None):
+        enabled = self.monitoring_checkbox.isChecked()
+        self.config["monitoring_enabled"] = enabled
+        if self.organizer is not None:
+            if enabled and not self.organizer.monitoring:
+                self.organizer.start_monitoring()
+            elif not enabled and self.organizer.monitoring:
+                self.organizer.stop_monitoring()
+        self.update_monitoring_status()
+
+    def update_monitoring_status(self):
+        if self.organizer is None:
+            self.monitoring_status.setText("File organizer unavailable")
+        elif self.organizer.observer is not None:
+            self.monitoring_status.setText(f"Watching {self.organizer.config.get('downloads_folder', '')}")
+        else:
+            self.monitoring_status.setText("Not organizing downloads (check the downloads folder)")
+
     def setup_tray(self):
         """Create a tray icon so closing the window can't strand the app."""
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -969,8 +1008,13 @@ class MessyFileOrganizerGUI(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def shutdown_organizer(self):
+        if self.organizer is not None:
+            self.organizer.stop_monitoring()
+
     def quit_application(self):
         self._force_quit = True
+        self.shutdown_organizer()
         if self.tray_icon is not None:
             self.tray_icon.hide()
         QApplication.instance().quit()
@@ -993,6 +1037,7 @@ class MessyFileOrganizerGUI(QMainWindow):
                 3000
             )
         else:
+            self.shutdown_organizer()
             event.accept()
 
 def main():
