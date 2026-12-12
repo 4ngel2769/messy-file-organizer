@@ -82,7 +82,7 @@ Or download the installer from the [latest release](https://github.com/4ngel2769
 
 ### Linux
 
-Download the AppImage from the [latest release](https://github.com/4ngel2769/messy-file-organizer/releases/latest) page.
+Download the Linux build from the [latest release](https://github.com/4ngel2769/messy-file-organizer/releases/latest) page, extract it and run `./install-linux.sh`.
 
 ## Using the GUI
 
@@ -133,7 +133,7 @@ If you prefer to run the application directly from source code, follow these ste
 Make sure you have the necessary libraries installed in your environment:
 
 ```bash
-pip install PyQt5 pillow watchdog plyer
+pip install PyQt5 pillow watchdog plyer pystray
 ```
 
 Clone and enter the repository:
@@ -152,7 +152,7 @@ pip install -r requirements.txt
 View available command line options:
 
 ```bash
-python gui.py --help
+python messy_organizer.py --help
 ```
 
 Start the application with the graphical interface:
@@ -172,39 +172,42 @@ Once running, the application will appear in your system tray. You can access se
 
 ## Building from Source
 
-You can build standalone executables from the source code.
-
-### Windows Building
+One PyInstaller spec builds the app on both Windows and Linux:
 
 ```bash
-# Install PyInstaller if you don't have it
-pip install pyinstaller
-
-# Navigate to the project directory
-cd messy-file-organizer
-
-# Create the executable
-pyinstaller --onefile --windowed --icon=mfo.ico --name="MessyFileOrganizer" gui.py
+pip install -r requirements.txt pyinstaller
+pyinstaller packaging/messy-file-organizer.spec --noconfirm
 ```
 
-The executable will be created in the `dist` folder.
+### Windows
 
-### Linux Building
+The self-contained executable is written to `dist\MessyFileOrganizer.exe`. You can copy it anywhere.
+
+### Linux
+
+The binary is written to `dist/MessyFileOrganizer`. Install it for the current user with:
 
 ```bash
-# Install PyInstaller if you don't have it
-pip install pyinstaller
-
-# Navigate to the project directory
-cd messy-file-organizer
-
-# Create the executable
-pyinstaller --onefile --windowed --icon=mfo.ico --name="MessyFileOrganizer" gui.py
+./packaging/install-linux.sh
 ```
 
-### macOS Building
+That puts the binary in `~/.local/bin`, a launcher in `~/.local/share/applications` and the icon in your icon theme.
 
-Building on macOS requires similar steps to Linux, but has not been extensively tested.
+Qt on Linux usually needs a few system libraries. On Debian/Ubuntu:
+
+```bash
+sudo apt install libxcb-xinerama0 libxkbcommon-x11-0 libegl1 libgl1 libnotify-bin
+```
+
+Desktop notifications use `notify-send` from `libnotify-bin`. The `--cli` tray mode needs a pystray backend (`python3-gi` with AppIndicator, or Xorg); the GUI uses Qt's own tray icon.
+
+### macOS
+
+The same spec should work on macOS, but it has not been tested.
+
+### Automatic builds
+
+[`.github/workflows/build.yml`](.github/workflows/build.yml) builds both platforms on every push and attaches the binaries to a GitHub release when you push a tag.
 
 ## Contributing
 
