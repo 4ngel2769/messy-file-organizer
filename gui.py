@@ -20,6 +20,28 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 from PyQt5.QtCore import Qt, QSize, QSettings, QDateTime, QTime, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QFontDatabase
 
+
+def apply_windows_title_bar(widget, dark_mode):
+    """Match the native Windows title bar to the app theme."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        hwnd = int(widget.winId())
+        dwm = ctypes.windll.dwmapi
+        dark = ctypes.c_int(1 if dark_mode else 0)
+        # 20 on Windows 10 1809+, 19 on older builds.
+        for attribute in (20, 19):
+            dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(dark), ctypes.sizeof(dark))
+        # Windows 11 also lets us set the exact caption and text colors.
+        caption, text = (0x000D0D0D, 0x00EDEDED) if dark_mode else (0x00EFEFEF, 0x00161616)
+        for attribute, color in ((35, caption), (36, text)):
+            value = ctypes.c_uint(color)
+            dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        pass
+
+
 class NewCategoryDialog(QDialog):
     def __init__(self, downloads_folder, parent=None):
         super().__init__(parent)
@@ -66,6 +88,7 @@ class NewCategoryDialog(QDialog):
 
         # Set initial path
         self.update_path()
+        apply_windows_title_bar(self, getattr(parent, "dark_mode", False))
 
     def mark_path_edited(self, text):
         self._path_edited = True
@@ -99,6 +122,14 @@ class MessyFileOrganizerGUI(QMainWindow):
         super().__init__()
         self.setWindowTitle("Messy File Organizer")
         self.setMinimumSize(980, 640)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(max(980, int(available.width() * 0.72)), max(980, available.width()))
+            height = min(max(640, int(available.height() * 0.78)), max(640, available.height()))
+            self.resize(width, height)
+            self.move(max(0, available.center().x() - width // 2),
+                      max(0, available.center().y() - height // 2))
         self.tray_icon = None
         self.organizer = None
         self._force_quit = False
@@ -196,6 +227,10 @@ class MessyFileOrganizerGUI(QMainWindow):
                 self.setStyleSheet(f.read())
         else:
             self.setStyleSheet("")  # fallback: no style
+        self.apply_title_bar_theme()
+
+    def apply_title_bar_theme(self):
+        apply_windows_title_bar(self, self.dark_mode)
     
     def load_config(self):
         if not os.path.exists(self.config_path):
@@ -1317,6 +1352,9 @@ class MessyFileOrganizerGUI(QMainWindow):
             event.accept()
 
 def main():
+    # Must be set before QApplication exists.
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     
     # Set application style to Fusion for better theme support

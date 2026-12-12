@@ -22,9 +22,13 @@ def main():
     else:
         # Import and run the GUI version
         try:
+            from PyQt5.QtCore import Qt
             from PyQt5.QtWidgets import QApplication
             from gui import MessyFileOrganizerGUI
-            
+
+            # Must be set before QApplication exists.
+            QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+            QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
             app = QApplication(sys.argv)
             window = MessyFileOrganizerGUI()
             window.show()
